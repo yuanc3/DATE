@@ -1,22 +1,22 @@
-
-from typing import List, Optional, Tuple, Union
-
+from typing import List, Optional, Tuple, Union, Any
 import torch
+import math
+from transformers.image_utils import ImageInput
 
-from transformers.image_utils import ImageInput, VideoInput
+# FIX: VideoInput is missing in some transformer versions
+VideoInput = Union[List[Any], Any]
+
 from transformers.processing_utils import Unpack
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen2_5_vl.processing_qwen2_5_vl import Qwen2_5_VLProcessorKwargs
-
-
 
 def date_processing_qwen2_5_vl__call__(
         self,
         images: ImageInput = None,
         text: Union[TextInput, PreTokenizedInput, List[TextInput], List[PreTokenizedInput]] = None,
         videos: VideoInput = None,
-        timestamps = None, # 新增传入参数
+        timestamps = None,
         **kwargs: Unpack[Qwen2_5_VLProcessorKwargs],
     ) -> BatchFeature:
         output_kwargs = self._merge_kwargs(
@@ -24,6 +24,7 @@ def date_processing_qwen2_5_vl__call__(
             tokenizer_init_kwargs=self.tokenizer.init_kwargs,
             **kwargs,
         )
+        
         if images is not None:
             image_inputs = self.image_processor(images=images, videos=None, **output_kwargs["images_kwargs"])
             image_grid_thw = image_inputs["image_grid_thw"]
@@ -32,8 +33,49 @@ def date_processing_qwen2_5_vl__call__(
             image_grid_thw = None
 
         if videos is not None:
-            videos_inputs = self.image_processor(images=None, videos=videos, **output_kwargs["images_kwargs"])
-            video_grid_thw = videos_inputs["video_grid_thw"]
+            # FIX: Flatten the batch of videos into a single list of frames
+            # videos is expected to be List[List[Frame]] (batch of videos)
+            all_frames = []
+            video_frame_counts = []
+            
+            for video in videos:
+                if isinstance(video, list):
+                    all_frames.extend(video)
+                    video_frame_counts.append(len(video))
+                else:
+                    # Fallback if a single tensor/image is passed (unlikely for video)
+                    all_frames.append(video)
+                    video_frame_counts.append(1)
+
+            # Process all frames as "images" since the processor removed 'videos' arg
+            videos_inputs = self.image_processor(images=all_frames, **output_kwargs["images_kwargs"])
+            
+            # The processor returns a grid for EACH frame (Treating them as independent images)
+            # We must aggregate these grids back into video volumes (T, H, W)
+            raw_grid = videos_inputs.pop("image_grid_thw") # Shape: (Total_Frames, 3)
+            
+            new_video_grids = []
+            start_idx = 0
+            for count in video_frame_counts:
+                # Extract grids for the current video
+                video_segment = raw_grid[start_idx : start_idx + count]
+                
+                # Assuming frames in one video have the same resolution (H, W)
+                h = video_segment[0, 1]
+                w = video_segment[0, 2]
+                t = count # Total frames
+                
+                new_video_grids.append([t, h, w])
+                start_idx += count
+            
+            # Assign the aggregated grid
+            videos_inputs["video_grid_thw"] = torch.tensor(new_video_grids, device=raw_grid.device)
+
+            # Rename pixel_values to what the model expects
+            if "pixel_values" in videos_inputs:
+                videos_inputs["pixel_values_videos"] = videos_inputs.pop("pixel_values")
+            
+            video_grid_thw = videos_inputs.get("video_grid_thw")
 
             fps = output_kwargs["videos_kwargs"].pop("fps", 2.0)
             if fps is None:
@@ -78,42 +120,41 @@ def date_processing_qwen2_5_vl__call__(
                         t = videos_inputs["video_grid_thw"][index][0]
                         stamps = timestamps
                         timestamps_length = len(stamps)
-                        segment = timestamps_length//t
+                        # Safety check to avoid division by zero if timestamps is empty
+                        if t > 0:
+                             segment = max(1, timestamps_length // t)
+                        else:
+                             segment = 1
+                        
                         new_timestamps = []
             
                         for j in range(t):
-                            
-                            # <mm:ss>
-                            # tmp_time = stamps[j*segment] 
-                            # minutes = math.floor(tmp_time // 60)
-                            # seconds = math.floor(tmp_time % 60)
-                            # # # tmp_time = "{:02d}:{:02d}:{:02d}".format(hours, minutes, seconds)
-                            # tmp_time = "{:02d}:{:02d}".format(minutes, seconds)
-                            # new_timestamps.append("<" + tmp_time + ">")
+                            # Ensure we don't go out of bounds
+                            idx = min(j * segment, len(stamps) - 1)
+                            new_timestamps.append("<" + str(round(stamps[idx],1)) + "s>")
 
-                            # <x.xs>
-                            new_timestamps.append("<" + str(round(stamps[j*segment],1)) + "s>")
-
-     
                         num_tokens = video_grid_thw[index].prod() // merge_length  
                         n_segments = len(new_timestamps) 
-                        interval = num_tokens // n_segments  
-                   
+                        if n_segments > 0:
+                            interval = num_tokens // n_segments  
+                        else:
+                            interval = num_tokens
 
-                        # video_token + timestamp + video_token + ...
                         video_with_stamps = ""
                         for j in range(n_segments):
                             video_with_stamps += "<|placeholder|>" * interval
                             video_with_stamps +=  new_timestamps[j]
+                        
+                        # Append remaining tokens if division wasn't exact
+                        remaining = num_tokens - (interval * n_segments)
+                        if remaining > 0:
+                             video_with_stamps += "<|placeholder|>" * remaining
        
-
                         text[i] = text[i].replace(self.video_token, video_with_stamps, 1)
-
                         index += 1
                     text[i] = text[i].replace("<|placeholder|>", self.video_token)
             else: 
                 for i in range(len(text)):
-                   
                     while self.video_token in text[i]:
                         text[i] = text[i].replace(
                             self.video_token,
@@ -125,7 +166,6 @@ def date_processing_qwen2_5_vl__call__(
   
         text_inputs = self.tokenizer(text, **output_kwargs["text_kwargs"])
         return BatchFeature(data={**text_inputs, **image_inputs, **videos_inputs})
-
 
 def date_get_rope_index(
     self,
@@ -208,20 +248,13 @@ def date_get_rope_index(
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
                 llm_pos_ids_list.append(torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx)
 
-                # 修改：顺序编码1，2，3，4，5...
                 range_tensor = torch.arange(llm_grid_t).view(-1, 1)
                 expanded_range = range_tensor.expand(-1, llm_grid_h * llm_grid_w)
                 t_index = expanded_range.long().flatten()
 
-                # 原始代码
-                # time_tensor = expanded_range * second_per_grid_t * self.config.vision_config.tokens_per_second
-                # time_tensor_long = time_tensor.long()
-                # t_index = time_tensor_long.flatten()
-
                 h_index = torch.arange(llm_grid_h).view(1, -1, 1).expand(llm_grid_t, -1, llm_grid_w).flatten()
                 w_index = torch.arange(llm_grid_w).view(1, 1, -1).expand(llm_grid_t, llm_grid_h, -1).flatten()
 
-                # 修改：实现vision token与时间戳token的交替位置编码
                 v_pos = torch.stack([t_index, h_index, w_index]) + text_len + st_idx
                 tokens_per_timestamp = llm_grid_h * llm_grid_w 
                 my_st = st
@@ -241,11 +274,6 @@ def date_get_rope_index(
                     llm_pos_ids_list.append(torch.arange(timestamp_len).view(1, -1).expand(3, -1) + st_idx)
 
                 st = my_st
-
-                # 原始代码
-                # llm_pos_ids_list.append(torch.stack([t_index, h_index, w_index]) + text_len + st_idx)
-                # st = ed + llm_grid_t * llm_grid_h * llm_grid_w
-   
 
             if st < len(input_tokens):
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
