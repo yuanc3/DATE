@@ -6,8 +6,6 @@ from transformers import CLIPProcessor, CLIPModel
 from decord import VideoReader
 import numpy as np
 
-
-
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
 model.to(device)
@@ -15,7 +13,6 @@ processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
 model.eval()
 
 batch_size = 2048
-
 
 def extract_frames(video_path, fps):
     if os.path.isdir(video_path):
@@ -91,4 +88,3 @@ def process_video_question(video_path, question, topk=512, fps=4, max_frames=256
     embedding = torch.cat(embedding,0)
   
     return score, timestamps, ids, embedding
-

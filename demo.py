@@ -48,13 +48,6 @@ def load_specific_frames(cap, frame_indices):
 
 
 def load_video(video_path: str, max_num_frames: int, fps: Union[int, float]=None, frame_extraction_fps: Union[int, float]=None, timestamps=None):
-    """Load video frames at fps. If total frames larger than `max_num_frames`, do downsample.
-       If 'fps' is `None`, load uniformly sample `max_num_frames` frames.
-
-       video_path: Should either be a videofile or a directory of extracted frames.
-
-       # NOTE: The extract frames must have name pattern of `%06d.(ext)`, or the loaded frame order will be wrong.
-    """
     if video_path.startswith("file://"):
         video_path = video_path[7:]
     if os.path.isdir(video_path): # directory extracted frames
@@ -102,7 +95,7 @@ def load_video(video_path: str, max_num_frames: int, fps: Union[int, float]=None
             cap.release()
             return frames, sampling_fps, timestamps
 
-    timestamps = [idx / frame_extraction_fps for idx in frame_indices]  # ← 添加此行，计算每帧的时间戳
+    timestamps = [idx / frame_extraction_fps for idx in frame_indices]
 
     # Convert into RGB format
     frames = [
@@ -173,38 +166,19 @@ def load_and_patch_model(model_name, hf_model_path, exp_configs, device):
         transformers.models.qwen2_5_vl.processing_qwen2_5_vl.Qwen2_5_VLProcessor.__call__ = date_processing_qwen2_5_vl__call__
         transformers.models.qwen2_5_vl.modeling_qwen2_5_vl.Qwen2_5_VLForConditionalGeneration.get_rope_index = date_get_rope_index
 
-        processor = AutoProcessor.from_pretrained(hf_model_path)
+        # FIX: Force use_fast=False to avoid "unexpected keyword argument 'videos'" error
+        processor = AutoProcessor.from_pretrained(hf_model_path, use_fast=False)
         
     else:
         raise NotImplementedError
     return model, processor
 
 
-
-
-# if __name__ == "__main__":
-#     #------------------- Modify the following configs ------------------#
-#     hf_model_path = 'Qwen/Qwen2.5-VL-7B-Instruct'
-#     model_name = 'qwen2_5_vl'
-#     #------------------- Modify the following settings ------------------#
-#     DEMO_VIDEO = 'asserts/demo.mp4'
-#     question = "When did his the straps of his pants slip off when he turned his back to dance?"
-#     max_frames = 24 
-#     Q2C = True # Query to Caption, if set to False, it will use the question directly.
-#     SAMPLE = True # Sample the video frames with TASS, if set to False, it will use the original method.
-    
-
-#     config_path = 'configs/demo.yaml'
-#     # NOTE: for 7B models in Nvidia GPUs
-#     device = 'cuda:0'
-#     # NOTE: for 72B models in Nvidia GPUs
-#     # device = 'auto'
 import argparse
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Qwen2.5-VL-7B-Instruct Demo")
 
-    # 添加命令行参数
     parser.add_argument("--hf_model_path", type=str, default='Qwen/Qwen2.5-VL-7B-Instruct', help="Huggingface model path")
     parser.add_argument("--model_name", type=str, default='qwen2_5_vl', help="Model name")
     parser.add_argument("--video", type=str, default='asserts/demo.mp4', help="Input demo video path")
@@ -213,21 +187,18 @@ if __name__ == "__main__":
     parser.add_argument("--q2c", action='store_true', help="Enable Query to Caption")
     parser.add_argument("--tass_sample", action='store_true', help="Enable TASS sampling")
     parser.add_argument("--config_path", type=str, default='configs/demo.yaml', help="Path to config YAML")
-    parser.add_argument("--device", type=str, default='cuda:0', help="Device to use. Use 'auto' for automatic device selection (e.g., for 72B models in Nvidia GPUs)")
+    parser.add_argument("--device", type=str, default='cuda:0', help="Device to use.")
 
     args = parser.parse_args()
     
-
-    #------------------------ No need to change ------------------------#
     video_info = {"type": "video", 
                   "video": args.video, 
                   "fps": 2.0}
 
     exp_configs = load_yaml(args.config_path)
-    model, processor = load_and_patch_model(args.model_name, args.hf_model_path, args.config_path, args.device)
+    model, processor = load_and_patch_model(args.model_name, args.hf_model_path, exp_configs, args.device)
     caption = args.question
     
-    # query->caption
     if args.q2c:
         from utils.query import chatcompletions
         caption = chatcompletions(question = args.question)
@@ -243,8 +214,6 @@ if __name__ == "__main__":
     else:
         final_timestamps = None
 
-
-    # Video
     conversation = [
         {
             "role": "system",
@@ -259,13 +228,11 @@ if __name__ == "__main__":
         }
     ]
 
-    # If final_timestamps is provided, it will sample the corresponding frames; if not provided or set to None, it will sample uniformly.
     video, sampling_fps, timestamps = fetch_video(video_info, exp_configs['max_num_frames'], exp_configs['sample_fps'], exp_configs['longsize_resolution'], timestamps = final_timestamps)
 
     text_prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
     videos_kwargs = dict(fps=sampling_fps)
     
-    # If `timestamps` is provided, it will embed the timestamps; if not provided or set to None, it will use the original method.
     inputs = processor(text=[text_prompt], videos=[video], padding=True, return_tensors="pt", timestamps=timestamps, **videos_kwargs)
 
     if args.device == 'auto':
@@ -274,10 +241,8 @@ if __name__ == "__main__":
         inputs = inputs.to(args.device)
     inputs['pixel_values_videos'] = inputs['pixel_values_videos'].to(torch.bfloat16)
 
-    # Inference: Generation of the output
     output_ids = model.generate(**inputs, do_sample=False, max_new_tokens=128)
 
     generated_ids = [output_ids[len(input_ids):] for input_ids, output_ids in zip(inputs.input_ids, output_ids)]
     output_text = processor.batch_decode(generated_ids, skip_special_tokens=True, clean_up_tokenization_spaces=True)
-    output_text = output_text
     print('Output text:\n', output_text)
